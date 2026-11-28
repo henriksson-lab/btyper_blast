@@ -46,6 +46,24 @@ impl NucleotideSearchResults {
     /// Supply the original query batch and database. A result with no hits
     /// writes zero bytes. Projection and output failures are returned as I/O
     /// errors. The caller controls buffering and flushing.
+    ///
+    /// # Write to a file
+    ///
+    /// This example replaces an existing `hits.tsv`. Flushing explicitly
+    /// lets the caller handle errors writing buffered data.
+    ///
+    /// ```no_run
+    /// use std::fs::File;
+    /// use std::io::{BufWriter, Write};
+    ///
+    /// # use btyper_blast::{NucleotideDatabase, PreparedNucleotideBatch, NucleotideSearchResults};
+    /// # fn save(results: &NucleotideSearchResults, batch: &PreparedNucleotideBatch, database: &NucleotideDatabase) -> std::io::Result<()> {
+    /// let mut output = BufWriter::new(File::create("hits.tsv")?);
+    /// results.write_outfmt6(batch, database, &mut output)?;
+    /// output.flush()?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn write_outfmt6(
         &self,
         batch: &PreparedNucleotideBatch,
@@ -65,6 +83,24 @@ impl ProteinSearchResults {
     /// Subject coordinates are in nucleotides. A result with no hits writes
     /// zero bytes. Projection and output failures are returned as I/O errors.
     /// The caller controls buffering and flushing.
+    ///
+    /// # Write to a file
+    ///
+    /// This example replaces an existing `hits.tsv`. Flushing explicitly
+    /// lets the caller handle errors writing buffered data.
+    ///
+    /// ```no_run
+    /// use std::fs::File;
+    /// use std::io::{BufWriter, Write};
+    ///
+    /// # use btyper_blast::{NucleotideDatabase, PreparedProteinBatch, ProteinSearchResults};
+    /// # fn save(results: &ProteinSearchResults, batch: &PreparedProteinBatch, database: &NucleotideDatabase) -> std::io::Result<()> {
+    /// let mut output = BufWriter::new(File::create("hits.tsv")?);
+    /// results.write_outfmt6(batch, database, &mut output)?;
+    /// output.flush()?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn write_outfmt6(
         &self,
         batch: &PreparedProteinBatch,

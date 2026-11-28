@@ -19,7 +19,6 @@ let database = builder.build()?;
 let query = PreparedNucleotideQuery::new("query_1", sequence, NucleotideTask::Blastn)?;
 let batch = PreparedNucleotideBatch::new(&[query])?;
 let results = batch.search(&database)?;
-results.write_outfmt6(&batch, &database, &mut std::io::stdout().lock())?;
 ```
 
 `NucleotideTask::Megablast` selects the plain `blastn` command's default task. `NucleotideTask::Blastn` selects its traditional task. For tblastn, construct `PreparedProteinQuery` values and a `PreparedProteinBatch`, then call `batch.search(&database)`. The default uses BLOSUM62, gaps 11/1, SEG, composition mode 2 and genetic code 1.
@@ -28,7 +27,20 @@ results.write_outfmt6(&batch, &database, &mut std::io::stdout().lock())?;
 
 Results contain owned HSPs, native context coordinates, edit scripts and full-precision statistics. `report::AlignmentReport` provides oriented endpoints, original alignment strings and BTOP. For tblastn, core identities/positives use the SEG-masked query as in upstream C; displayed identities are recomputed from restored aligned residues as in the original formatter. Those counts can legitimately differ.
 
-`write_outfmt6` writes the 12 standard tab-separated BLAST fields with one row per HSP. It takes the prepared batch and database used for the search and works with both nucleotide and tblastn results. [BLAST tabular field reference](https://www.ncbi.nlm.nih.gov/sites/books/NBK279684/table/appendices.T.options_common_to_all_blast/)
+### Write BLAST format 6 to a file
+
+Call `results.write_outfmt6` with a buffered file and the same batch and database used for the search. This works for blastn, megablast, and tblastn and writes the 12 standard tab-separated fields, one row per alignment. [BLAST tabular field reference](https://www.ncbi.nlm.nih.gov/sites/books/NBK279684/table/appendices.T.options_common_to_all_blast/)
+
+```rust
+use std::fs::File;
+use std::io::{BufWriter, Write};
+
+let mut output = BufWriter::new(File::create("hits.tsv")?);
+results.write_outfmt6(&batch, &database, &mut output)?;
+output.flush()?;
+```
+
+`File::create` overwrites an existing `hits.tsv`. Calling `flush` explicitly lets the caller handle any error writing buffered data to disk.
 
 Use `try_for_each_alignment` to select columns or filter rows. Each alignment report has typed fields and a `percent_identity()` method. Call the report's `write_outfmt6` method to write an individual row in the standard format.
 
