@@ -43,9 +43,7 @@ mod protein_chunks;
 pub mod protein_redo;
 pub mod protein_search;
 
-pub use nucleotide_search::{
-    search_nucleotide_database, NucleotideSearchError, NucleotideSearchResults,
-};
-pub use protein_search::{search_protein_database, ProteinSearchError, ProteinSearchResults};
+pub use nucleotide_search::{NucleotideSearchError, NucleotideSearchResults};
+pub use protein_search::{ProteinSearchError, ProteinSearchResults};
 pub mod query_batch_size;
 pub mod query_split;

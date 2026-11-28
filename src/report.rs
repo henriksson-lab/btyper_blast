@@ -1,12 +1,21 @@
-//! In-memory display projection of completed native HSPs. This adapter does not
-//! alter search algorithms or scores and does not construct ASN.1 Seq-aligns.
+//! Display projection of completed native HSPs, including BLAST tabular output.
+//!
+//! Numeric display follows the pinned BLAST+ 2.17.0+ implementation in
+//! `src/objtools/align_format/{tabular.cpp,align_format_util.cpp}` and
+//! `include/objtools/align_format/tabular.hpp`. The Rust adapter uses caller
+//! sequence IDs and formats the native HSP statistics directly.
 use crate::core::{
     blast_encoding::{BLASTNA_TO_IUPACNA, NCBISTDAA_TO_AMINOACID},
     blast_hits::BlastHSP,
     gapinfo::EGapAlignOpType,
 };
-use std::fmt;
+use crate::{
+    NucleotideDatabase, NucleotideSearchResults, PreparedNucleotideBatch, PreparedProteinBatch,
+    ProteinSearchResults,
+};
+use std::{fmt, io};
 
+/// An alignment could not be projected from the search results and sequences.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReportError {
     InvalidCoordinates,
@@ -14,6 +23,8 @@ pub enum ReportError {
     InvalidEditScript,
     UnsupportedFrame,
     InvalidResidue,
+    /// Result metadata does not match the supplied query batch or database.
+    InvalidResultIndex,
 }
 impl fmt::Display for ReportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -21,6 +32,50 @@ impl fmt::Display for ReportError {
     }
 }
 impl std::error::Error for ReportError {}
+
+impl From<ReportError> for io::Error {
+    /// Carries a projection error through an I/O writer as invalid data.
+    fn from(error: ReportError) -> Self {
+        Self::new(io::ErrorKind::InvalidData, error)
+    }
+}
+
+impl NucleotideSearchResults {
+    /// Writes one standard BLAST outfmt 6 row per HSP in result order.
+    ///
+    /// Supply the original query batch and database. A result with no hits
+    /// writes zero bytes. Projection and output failures are returned as I/O
+    /// errors. The caller controls buffering and flushing.
+    pub fn write_outfmt6(
+        &self,
+        batch: &PreparedNucleotideBatch,
+        database: &NucleotideDatabase,
+        output: &mut (impl io::Write + ?Sized),
+    ) -> io::Result<()> {
+        self.try_for_each_alignment(batch, database, |query_id, subject_id, hit| {
+            hit.write_outfmt6(output, query_id, subject_id)
+        })
+    }
+}
+
+impl ProteinSearchResults {
+    /// Writes one standard BLAST outfmt 6 row per HSP in result order.
+    ///
+    /// Supply the original protein query batch and nucleotide database.
+    /// Subject coordinates are in nucleotides. A result with no hits writes
+    /// zero bytes. Projection and output failures are returned as I/O errors.
+    /// The caller controls buffering and flushing.
+    pub fn write_outfmt6(
+        &self,
+        batch: &PreparedProteinBatch,
+        database: &NucleotideDatabase,
+        output: &mut (impl io::Write + ?Sized),
+    ) -> io::Result<()> {
+        self.try_for_each_alignment(batch, database, |query_id, subject_id, hit| {
+            hit.write_outfmt6(output, query_id, subject_id)
+        })
+    }
+}
 
 /// Endpoints use BLAST tabular's one-based, inclusive coordinates. Nucleotide
 /// query alignments are oriented to the forward query; tblastn retains the
@@ -46,6 +101,50 @@ pub struct AlignmentReport {
     pub sseq: String,
 }
 impl AlignmentReport {
+    /// Returns the percentage of alignment columns with identical residues,
+    /// including gap columns in the denominator. An empty alignment returns 0.
+    pub fn percent_identity(&self) -> f64 {
+        if self.length == 0 {
+            0.0
+        } else {
+            f64::from(self.nident) / self.length as f64 * 100.0
+        }
+    }
+
+    /// Writes a single headerless BLAST outfmt 6 row with a trailing newline.
+    ///
+    /// The columns are `qseqid sseqid pident length mismatch gapopen qstart
+    /// qend sstart send evalue bitscore`. Coordinates are one-based and inclusive.
+    /// IDs are written as supplied. Tabs and line breaks in IDs return
+    /// [`io::ErrorKind::InvalidInput`].
+    pub fn write_outfmt6(
+        &self,
+        output: &mut (impl io::Write + ?Sized),
+        query_id: &str,
+        subject_id: &str,
+    ) -> io::Result<()> {
+        if query_id.contains(['\t', '\r', '\n']) || subject_id.contains(['\t', '\r', '\n']) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "sequence IDs must not contain tabs or line breaks",
+            ));
+        }
+        writeln!(
+            output,
+            "{query_id}\t{subject_id}\t{:.3}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            self.percent_identity(),
+            self.length,
+            self.mismatch,
+            self.gapopen,
+            self.qstart,
+            self.qend,
+            self.sstart,
+            self.send,
+            format_evalue(self.evalue),
+            format_bit_score(self.bitscore),
+        )
+    }
+
     /// `query_context` is the original context selected by hsp.context, without
     /// a leading sentinel. `subject` contains restored, uncompressed BLASTna.
     pub fn nucleotide(
@@ -217,6 +316,45 @@ impl AlignmentReport {
             qseq: String::from_utf8(qseq).expect("ASCII residue table"),
             sseq: String::from_utf8(sseq).expect("ASCII residue table"),
         }
+    }
+}
+
+/// Formats the E-value using BLAST+ 2.17.0 tabular SetScores.
+fn format_evalue(evalue: f64) -> String {
+    if evalue < 1e-180 {
+        "0.0".to_owned()
+    } else if evalue < 0.0009 {
+        format_scientific(evalue, 2)
+    } else if evalue < 0.1 {
+        format!("{evalue:.3}")
+    } else if evalue < 1.0 {
+        format!("{evalue:.2}")
+    } else if evalue < 10.0 {
+        format!("{evalue:.1}")
+    } else {
+        format!("{evalue:2.0}")
+    }
+}
+
+/// Formats the bit score using BLAST+ 2.17.0 GetScoreString.
+fn format_bit_score(bitscore: f64) -> String {
+    if bitscore > 99999.0 {
+        format_scientific(bitscore, 3)
+    } else if bitscore > 99.9 {
+        format!("{:3.0}", bitscore.trunc())
+    } else {
+        format!("{bitscore:4.1}")
+    }
+}
+
+/// Adds the explicit exponent sign and minimum two exponent digits used by BLAST.
+fn format_scientific(value: f64, decimals: usize) -> String {
+    let formatted = format!("{value:.decimals$e}");
+    if let Some((mantissa, exponent)) = formatted.split_once('e') {
+        let exponent: i32 = exponent.parse().expect("Rust scientific exponent");
+        format!("{mantissa}e{exponent:+03}")
+    } else {
+        formatted
     }
 }
 

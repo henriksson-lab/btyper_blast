@@ -9,7 +9,7 @@ The search pipelines include DUST/SEG filtering, the original lookup/scanning an
 ```rust
 use btyper_blast::{
     DatabaseBuilder, NucleotideTask, PreparedNucleotideBatch,
-    PreparedNucleotideQuery, search_nucleotide_database,
+    PreparedNucleotideQuery,
 };
 
 let sequence = b"ACGTTGCAGATCGTACGATTCGAGCTAGCTGA";
@@ -18,14 +18,35 @@ builder.add_sequence("contig_1", sequence)?;
 let database = builder.build()?;
 let query = PreparedNucleotideQuery::new("query_1", sequence, NucleotideTask::Blastn)?;
 let batch = PreparedNucleotideBatch::new(&[query])?;
-let results = search_nucleotide_database(&batch, &database)?;
+let results = batch.search(&database)?;
+results.write_outfmt6(&batch, &database, &mut std::io::stdout().lock())?;
 ```
 
-`NucleotideTask::Megablast` selects the plain `blastn` command's default task. `NucleotideTask::Blastn` selects its traditional task. For tblastn, construct `PreparedProteinQuery` values and a `PreparedProteinBatch`, then call `search_protein_database(&batch, &database)`. The default uses BLOSUM62, gaps 11/1, SEG, composition mode 2 and genetic code 1.
+`NucleotideTask::Megablast` selects the plain `blastn` command's default task. `NucleotideTask::Blastn` selects its traditional task. For tblastn, construct `PreparedProteinQuery` values and a `PreparedProteinBatch`, then call `batch.search(&database)`. The default uses BLOSUM62, gaps 11/1, SEG, composition mode 2 and genetic code 1.
 
 `NucleotideDatabase::from_fasta(reader)` accepts ordinary nucleotide FASTA and exposes omitted invalid-residue diagnostics through `warnings()`. Direct builders reject invalid residues. Database U becomes T and '-' becomes N; query hyphens are ignored. Identifiers, insertion order, duplicate identifiers and database statistics are retained. Empty database records are rejected. Full NCBI Bioseq/FASTA extensions are not implemented. Database persistence is outside scope; the library creates databases in memory.
 
 Results contain owned HSPs, native context coordinates, edit scripts and full-precision statistics. `report::AlignmentReport` provides oriented endpoints, original alignment strings and BTOP. For tblastn, core identities/positives use the SEG-masked query as in upstream C; displayed identities are recomputed from restored aligned residues as in the original formatter. Those counts can legitimately differ.
+
+`write_outfmt6` writes the 12 standard tab-separated BLAST fields with one row per HSP. It takes the prepared batch and database used for the search and works with both nucleotide and tblastn results. [BLAST tabular field reference](https://www.ncbi.nlm.nih.gov/sites/books/NBK279684/table/appendices.T.options_common_to_all_blast/)
+
+Use `try_for_each_alignment` to select columns or filter rows. Each alignment report has typed fields and a `percent_identity()` method. Call the report's `write_outfmt6` method to write an individual row in the standard format.
+
+```rust
+let mut output = std::io::stdout().lock();
+results.try_for_each_alignment(&batch, &database, |query_id, subject_id, hit| {
+    if hit.percent_identity() >= 95.0 {
+        hit.write_outfmt6(&mut output, query_id, subject_id)?;
+    }
+    Ok::<(), Box<dyn std::error::Error>>(())
+})?;
+```
+
+The [native search example](examples/native_search.rs) reads a database and queries from FASTA and writes format 6 to standard output.
+
+```sh
+cargo run --release --example native_search -- --outfmt6 blastn database.fna queries.fasta > hits.tsv
+```
 
 ## Correctness evidence
 
@@ -64,7 +85,7 @@ python3 scripts/differential_result_limits.py --native target/release/examples/n
 python3 scripts/small_genome_inputs.py --fetch
 ```
 
-`native_search [--raw-json] <megablast|blastn|tblastn> <database.fna> <queries.fasta>` is a validation/display example. Its results come from the native memory API; it does not invoke original BLAST. `--raw-json` exposes core values and float bits. [compare_core_results.py](scripts/compare_core_results.py) compares them with [core_result_oracle.py](scripts/core_result_oracle.py).
+`native_search [--raw-json|--outfmt6] <megablast|blastn|tblastn> <database.fna> <queries.fasta>` is a validation/display example backed by the native memory API. The default writes extended validation columns. `--raw-json` exposes core values and float bits. [compare_core_results.py](scripts/compare_core_results.py) compares them with [core_result_oracle.py](scripts/core_result_oracle.py).
 
 ## Performance and portability
 

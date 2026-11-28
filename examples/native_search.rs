@@ -1,16 +1,6 @@
 //! Small validation driver. Search/results stay in memory; tabular display is stdout.
 use btyper_blast::{
-    core::{
-        blast_encoding::NCBI4NA_TO_BLASTNA,
-        blast_program::EBlastProgramType,
-        blast_target_translation::{
-            blast_hsp_get_target_translation, blast_target_translation_new,
-        },
-        genetic_code::STANDARD_GENETIC_CODE,
-    },
-    nucleotide_search::search_nucleotide_database,
-    report::AlignmentReport,
-    search_protein_database, NucleotideDatabase, NucleotideTask, PreparedNucleotideBatch,
+    report::AlignmentReport, NucleotideDatabase, NucleotideTask, PreparedNucleotideBatch,
     PreparedNucleotideQuery, PreparedProteinBatch, PreparedProteinQuery,
 };
 use std::{
@@ -19,6 +9,7 @@ use std::{
     io::{self, BufRead, BufReader, Write},
 };
 
+/// Read query IDs and residue bytes from a FASTA file.
 fn read_queries(path: &str) -> Result<Vec<(String, Vec<u8>)>, Box<dyn Error>> {
     let mut records = Vec::new();
     let mut current: Option<(String, Vec<u8>)> = None;
@@ -50,6 +41,7 @@ fn read_queries(path: &str) -> Result<Vec<(String, Vec<u8>)>, Box<dyn Error>> {
     }
     Ok(records)
 }
+/// Write the extended alignment row used by the differential validation scripts.
 fn write_hit(
     output: &mut impl Write,
     query_id: &str,
@@ -80,138 +72,83 @@ fn write_hit(
         h.sseq
     )
 }
+/// Output modes supported by the example driver.
+enum OutputFormat {
+    Validation,
+    RawJson,
+    Outfmt6,
+}
+
+/// Run a native FASTA search and stream its results to standard output.
 fn main() -> Result<(), Box<dyn Error>> {
-    let mut args: Vec<String> = std::env::args().collect();
-    let raw = args.get(1).is_some_and(|arg| arg == "--raw-json");
-    if raw {
-        args.remove(1);
-    }
-    if args.len() != 4 {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (format, paths) = match args.split_first() {
+        Some((flag, rest)) if flag == "--raw-json" => (OutputFormat::RawJson, rest),
+        Some((flag, rest)) if flag == "--outfmt6" => (OutputFormat::Outfmt6, rest),
+        _ => (OutputFormat::Validation, args.as_slice()),
+    };
+    let [task_name, database_path, query_path] = paths else {
         return Err(
-            "usage: native_search [--raw-json] <megablast|blastn|tblastn> <database.fna> <queries.fasta>".into(),
+            "usage: native_search [--raw-json|--outfmt6] <megablast|blastn|tblastn> <database.fna> <queries.fasta>".into(),
         );
+    };
+    if task_name == "tblastn" {
+        return protein_search(database_path, query_path, format);
     }
-    if args[1] == "tblastn" {
-        return protein_search(&args[2], &args[3], raw);
-    }
-    let task = match args[1].as_str() {
+    let task = match task_name.as_str() {
         "megablast" => NucleotideTask::Megablast,
         "blastn" => NucleotideTask::Blastn,
         _ => return Err("expected megablast or blastn".into()),
     };
-    let database = NucleotideDatabase::from_fasta(BufReader::new(File::open(&args[2])?))?;
-    let queries = read_queries(&args[3])?
+    let database = NucleotideDatabase::from_fasta(BufReader::new(File::open(database_path)?))?;
+    let queries = read_queries(query_path)?
         .into_iter()
         .map(|(id, seq)| PreparedNucleotideQuery::new(id, &seq, task))
         .collect::<Result<Vec<_>, _>>()?;
     let batch = PreparedNucleotideBatch::new(&queries)?;
-    let results = search_nucleotide_database(&batch, &database)?;
+    let results = batch.search(&database)?;
     let mut output = io::BufWriter::new(io::stdout().lock());
-    if raw {
-        write_raw_results(&mut output, &results.results)?;
-        output.flush()?;
-        return Ok(());
-    }
-    let mut subject_range = Vec::new();
-    for (query_index, hitlist) in results.results.hitlist_array.iter().enumerate() {
-        let Some(hitlist) = hitlist else { continue };
-        for list in hitlist.hsplist_array[..hitlist.hsplist_count as usize]
-            .iter()
-            .flatten()
-        {
-            let subject = database
-                .sequence(list.oid as usize)
-                .ok_or("invalid result OID")?;
-            for hsp in list.hsp_array[..list.hspcnt as usize].iter().flatten() {
-                let ctx = &results.query_info.contexts[hsp.context as usize];
-                let start = ctx.query_offset as usize;
-                let query = &batch.blastna_contexts()[start..start + ctx.query_length as usize];
-                let origin = usize::try_from(hsp.subject.offset)?;
-                let end = usize::try_from(hsp.subject.end)?;
-                let residues = subject
-                    .ncbi4na()
-                    .get(origin..end)
-                    .ok_or("invalid HSP subject interval")?;
-                subject_range.clear();
-                subject_range.extend(
-                    residues
-                        .iter()
-                        .map(|base| NCBI4NA_TO_BLASTNA[*base as usize]),
-                );
-                let hit = AlignmentReport::nucleotide_range(
-                    hsp,
-                    query,
-                    &subject_range,
-                    hsp.subject.offset,
-                )?;
-                write_hit(
-                    &mut output,
-                    &results.query_ids[query_index],
-                    subject.id(),
-                    hit,
-                )?;
-            }
+    match format {
+        OutputFormat::Outfmt6 => results.write_outfmt6(&batch, &database, &mut output)?,
+        OutputFormat::RawJson => write_raw_results(&mut output, &results.results)?,
+        OutputFormat::Validation => {
+            results.try_for_each_alignment(&batch, &database, |query_id, subject_id, hit| {
+                write_hit(&mut output, query_id, subject_id, hit).map_err(Box::<dyn Error>::from)
+            })?;
         }
     }
     output.flush()?;
     Ok(())
 }
 
-fn protein_search(database_path: &str, query_path: &str, raw: bool) -> Result<(), Box<dyn Error>> {
+/// Run the translated-subject search and write the selected output format.
+fn protein_search(
+    database_path: &str,
+    query_path: &str,
+    format: OutputFormat,
+) -> Result<(), Box<dyn Error>> {
     let database = NucleotideDatabase::from_fasta(BufReader::new(File::open(database_path)?))?;
     let queries = read_queries(query_path)?
         .into_iter()
         .map(|(id, seq)| PreparedProteinQuery::new(id, &seq))
         .collect::<Result<Vec<_>, _>>()?;
     let batch = PreparedProteinBatch::new(&queries)?;
-    let results = search_protein_database(&batch, &database)?;
+    let results = batch.search(&database)?;
     let mut output = io::BufWriter::new(io::stdout().lock());
-    if raw {
-        write_raw_results(&mut output, &results.results)?;
-        output.flush()?;
-        return Ok(());
-    }
-    for (query_index, hitlist) in results.results.hitlist_array.iter().enumerate() {
-        let Some(hitlist) = hitlist else { continue };
-        for list in hitlist.hsplist_array[..hitlist.hsplist_count as usize]
-            .iter()
-            .flatten()
-        {
-            let subject = database
-                .sequence(list.oid as usize)
-                .ok_or("invalid result OID")?;
-            let mut target = blast_target_translation_new(
-                subject.ncbi4na(),
-                &STANDARD_GENETIC_CODE,
-                EBlastProgramType::Tblastn,
-                false,
-            );
-            for hsp in list.hsp_array[..list.hspcnt as usize].iter().flatten() {
-                let view = blast_hsp_get_target_translation(&mut target, Some(hsp))
-                    .ok_or("missing subject translation for display")?;
-                let ctx = &results.query_info.contexts[hsp.context as usize];
-                let start = ctx.query_offset as usize;
-                let query = &batch.original_contexts()[start..start + ctx.query_length as usize];
-                let hit = AlignmentReport::translated_subject_range(
-                    hsp,
-                    query,
-                    view.residues,
-                    view.start_shift,
-                    subject.len() as i32,
-                )?;
-                write_hit(
-                    &mut output,
-                    &results.query_ids[query_index],
-                    subject.id(),
-                    hit,
-                )?;
-            }
+    match format {
+        OutputFormat::Outfmt6 => results.write_outfmt6(&batch, &database, &mut output)?,
+        OutputFormat::RawJson => write_raw_results(&mut output, &results.results)?,
+        OutputFormat::Validation => {
+            results.try_for_each_alignment(&batch, &database, |query_id, subject_id, hit| {
+                write_hit(&mut output, query_id, subject_id, hit).map_err(Box::<dyn Error>::from)
+            })?;
         }
     }
     output.flush()?;
     Ok(())
 }
 
+/// Write one JSON line for each native result, query, subject list and HSP.
 fn write_raw_results(
     output: &mut impl Write,
     results: &btyper_blast::core::blast_hits::BlastHSPResults,
@@ -265,6 +202,7 @@ fn write_raw_results(
     }
     Ok(())
 }
+/// Write a native segment and its context-local coordinates as JSON.
 fn write_raw_segment(
     output: &mut impl Write,
     segment: &btyper_blast::core::blast_hits::BlastSeg,

@@ -3,6 +3,7 @@
 //! final result heaps and Evalue ordering apply after selected HSPs are traced.
 use crate::core::{
     blast_diagnostics::BlastUngappedStats,
+    blast_encoding::NCBI4NA_TO_BLASTNA,
     blast_hits::*,
     blast_parameters::blast_scoring_parameters_new,
     blast_program::EBlastProgramType,
@@ -14,6 +15,7 @@ use crate::nucleotide_setup::{
     expand_nucleotide_subject, NucleotideInitialSearch, NucleotideSetupError,
 };
 use crate::query_split::{blast_hsp_stream_merge, QuerySplitError, QuerySplitPlan};
+use crate::report::{AlignmentReport, ReportError};
 use crate::{NucleotideDatabase, NucleotideTask, PreparedNucleotideBatch};
 use std::fmt;
 #[derive(Debug)]
@@ -87,6 +89,91 @@ pub struct NucleotideSearchResults {
     pub preliminary_subject_lists: usize,
     pub traceback_subject_lists: usize,
 }
+
+impl NucleotideSearchResults {
+    /// Visits each completed HSP in search result order with its query ID,
+    /// subject ID, and projected alignment. Use the same batch and database
+    /// used to run the search. The callback can use the report to filter
+    /// alignments or write a custom report without collecting rows in memory.
+    ///
+    /// Stops at the first projection or callback error. Queries without hits
+    /// do not invoke the callback. The callback error type must accept a
+    /// [`ReportError`].
+    pub fn try_for_each_alignment<E: From<ReportError>>(
+        &self,
+        batch: &PreparedNucleotideBatch,
+        database: &NucleotideDatabase,
+        mut visit: impl FnMut(&str, &str, AlignmentReport) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if self.task != batch.task() || self.query_ids != batch.identifiers() {
+            return Err(ReportError::InvalidResultIndex.into());
+        }
+        let query_contexts = batch.blastna_contexts();
+        let mut subject_range = Vec::new();
+        for (query_index, hitlist) in self.results.hitlist_array.iter().enumerate() {
+            let Some(hitlist) = hitlist else { continue };
+            let query_id = self
+                .query_ids
+                .get(query_index)
+                .ok_or(ReportError::InvalidResultIndex)?;
+            let lists = hitlist
+                .hsplist_array
+                .get(..hitlist.hsplist_count as usize)
+                .ok_or(ReportError::InvalidResultIndex)?;
+            for list in lists.iter().flatten() {
+                let oid = list.oid as usize;
+                let subject = database
+                    .sequence(oid)
+                    .ok_or(ReportError::InvalidResultIndex)?;
+                let subject_id = self
+                    .subject_ids
+                    .get(oid)
+                    .ok_or(ReportError::InvalidResultIndex)?;
+                if subject_id != subject.id() {
+                    return Err(ReportError::InvalidResultIndex.into());
+                }
+                let hsps = list
+                    .hsp_array
+                    .get(..list.hspcnt as usize)
+                    .ok_or(ReportError::InvalidResultIndex)?;
+                for hsp in hsps.iter().flatten() {
+                    let context = self
+                        .query_info
+                        .contexts
+                        .get(hsp.context as usize)
+                        .filter(|context| context.query_index as usize == query_index)
+                        .ok_or(ReportError::InvalidResultIndex)?;
+                    let end = context
+                        .query_offset
+                        .checked_add(context.query_length)
+                        .ok_or(ReportError::InvalidCoordinates)?;
+                    let query = query_contexts
+                        .get(context.query_offset as usize..end as usize)
+                        .ok_or(ReportError::InvalidCoordinates)?;
+                    let residues = subject
+                        .ncbi4na()
+                        .get(hsp.subject.offset as usize..hsp.subject.end as usize)
+                        .ok_or(ReportError::InvalidCoordinates)?;
+                    subject_range.clear();
+                    subject_range.extend(
+                        residues
+                            .iter()
+                            .map(|&base| NCBI4NA_TO_BLASTNA[base as usize]),
+                    );
+                    let report = AlignmentReport::nucleotide_range(
+                        hsp,
+                        query,
+                        &subject_range,
+                        hsp.subject.offset,
+                    )?;
+                    visit(query_id, subject_id, report)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Source preliminary engine and collector for one complete query batch.
 /// Query splitting invokes this for each local batch before stream merging;
 /// final traceback is deliberately absent from this stage.
@@ -164,157 +251,164 @@ fn collect_preliminary_database(
     Ok(preliminary)
 }
 
-/// Search a prepared query batch using its standard blastn or megablast task.
-/// This assembles native kernels; full supported-result parity and performance
-/// remain separate verification requirements.
-pub fn search_nucleotide_database(
-    batch: &PreparedNucleotideBatch,
-    database: &NucleotideDatabase,
-) -> Result<NucleotideSearchResults, NucleotideSearchError> {
-    if database.is_empty() {
-        return Err(NucleotideSearchError::EmptyDatabase);
-    }
-    if database.len() > i32::MAX as usize || database.total_length() > i64::MAX as u64 {
-        return Err(NucleotideSearchError::DatabaseTooLarge);
-    }
-    let lengths: Vec<_> = (0..batch.query_info().num_queries as usize)
-        .map(|query| batch.query_info().contexts[2 * query].query_length as usize)
-        .collect();
-    let plan = QuerySplitPlan::nucleotide(batch.task(), &lengths)?;
-    let mut search = if plan.is_split() {
-        NucleotideInitialSearch::new_for_traceback(batch, database)?
-    } else {
-        NucleotideInitialSearch::new(batch, database)?
-    };
-    let query_info = search.query_info().clone();
-    let program = EBlastProgramType::Blastn;
-    let options = search
-        .hit_parameters
-        .options
-        .as_ref()
-        .ok_or(NucleotideSearchError::MissingState("hit-saving options"))?
-        .clone();
-    let (mut preliminary, ungapped_stats) = if !plan.is_split() {
-        let preliminary = collect_preliminary_database(&mut search, database)?;
-        (preliminary, *search.stats())
-    } else {
-        // CQuerySplitter re-runs setup on each local sequence piece, while
-        // SetEffectiveSearchSpace passes the full vector unchanged. Source
-        // CalcEffLengths indexes that prefix by LOCAL context, not global map.
-        let effective_spaces: Vec<_> = query_info
-            .contexts
-            .iter()
-            .map(|context| context.eff_searchsp)
+impl PreparedNucleotideBatch {
+    /// Search a prepared query batch using its standard blastn or megablast task.
+    /// This assembles native kernels; full supported-result parity and performance
+    /// remain separate verification requirements.
+    pub fn search(
+        &self,
+        database: &NucleotideDatabase,
+    ) -> Result<NucleotideSearchResults, NucleotideSearchError> {
+        let batch = self;
+        if database.is_empty() {
+            return Err(NucleotideSearchError::EmptyDatabase);
+        }
+        if database.len() > i32::MAX as usize || database.total_length() > i64::MAX as u64 {
+            return Err(NucleotideSearchError::DatabaseTooLarge);
+        }
+        let lengths: Vec<_> = (0..batch.query_info().num_queries as usize)
+            .map(|query| batch.query_info().contexts[2 * query].query_length as usize)
             .collect();
-        let mut combined = blast_hsp_results_new(query_info.num_queries);
-        let mut stats = BlastUngappedStats::default();
-        for chunk in 0..plan.num_chunks() {
-            let local_batch = plan.prepare_nucleotide_batch_chunk(chunk, batch)?;
-            let mut local_search = match NucleotideInitialSearch::new_with_effective_searchspaces(
-                &local_batch,
-                database,
-                &effective_spaces,
-            ) {
-                Ok(search) => search,
-                // Original prelim_stage.cpp ignores only a split chunk whose
-                // every context lacks calculable ungapped KA parameters.
-                Err(NucleotideSetupError::Upstream {
-                    stage: "ungapped statistics",
-                    status: 1,
-                }) => continue,
-                Err(error) => return Err(error.into()),
-            };
-            let mut local = collect_preliminary_database(&mut local_search, database)?;
-            let local_stats = local_search.stats();
-            stats.lookup_hits = stats.lookup_hits.wrapping_add(local_stats.lookup_hits);
-            stats.num_seqs_lookup_hits = stats
-                .num_seqs_lookup_hits
-                .wrapping_add(local_stats.num_seqs_lookup_hits);
-            stats.init_extends = stats.init_extends.wrapping_add(local_stats.init_extends);
-            stats.good_init_extends = stats
-                .good_init_extends
-                .wrapping_add(local_stats.good_init_extends);
-            stats.num_seqs_passed = stats
-                .num_seqs_passed
-                .wrapping_add(local_stats.num_seqs_passed);
-            checked(
-                blast_hsp_stream_merge(
-                    plan.split_block(),
-                    chunk,
-                    &mut local,
-                    &mut combined,
-                    program,
-                ),
-                "split query preliminary stream merge",
-            )?;
-        }
-        (combined, stats)
-    };
-    // BlastHSPStreamClose transfers the collector's selected lists, assigns
-    // query_index, sorts decreasing OID, then BatchRead consumes from the end.
-    let mut selected = Vec::new();
-    for query_index in 0..preliminary.num_queries as usize {
-        if let Some(hitlist) = preliminary.hitlist_array[query_index].as_mut() {
-            for entry in &mut hitlist.hsplist_array[..hitlist.hsplist_count as usize] {
-                if let Some(mut list) = entry.take() {
-                    list.query_index = query_index as i32;
-                    selected.push(list);
-                }
+        let plan = QuerySplitPlan::nucleotide(batch.task(), &lengths)?;
+        let mut search = if plan.is_split() {
+            NucleotideInitialSearch::new_for_traceback(batch, database)?
+        } else {
+            NucleotideInitialSearch::new(batch, database)?
+        };
+        let query_info = search.query_info().clone();
+        let program = EBlastProgramType::Blastn;
+        let options = search
+            .hit_parameters
+            .options
+            .as_ref()
+            .ok_or(NucleotideSearchError::MissingState("hit-saving options"))?
+            .clone();
+        let (mut preliminary, ungapped_stats) = if !plan.is_split() {
+            let preliminary = collect_preliminary_database(&mut search, database)?;
+            (preliminary, *search.stats())
+        } else {
+            // CQuerySplitter re-runs setup on each local sequence piece, while
+            // SetEffectiveSearchSpace passes the full vector unchanged. Source
+            // CalcEffLengths indexes that prefix by LOCAL context, not global map.
+            let effective_spaces: Vec<_> = query_info
+                .contexts
+                .iter()
+                .map(|context| context.eff_searchsp)
+                .collect();
+            let mut combined = blast_hsp_results_new(query_info.num_queries);
+            let mut stats = BlastUngappedStats::default();
+            for chunk in 0..plan.num_chunks() {
+                let local_batch = plan.prepare_nucleotide_batch_chunk(chunk, batch)?;
+                let mut local_search =
+                    match NucleotideInitialSearch::new_with_effective_searchspaces(
+                        &local_batch,
+                        database,
+                        &effective_spaces,
+                    ) {
+                        Ok(search) => search,
+                        // Original prelim_stage.cpp ignores only a split chunk whose
+                        // every context lacks calculable ungapped KA parameters.
+                        Err(NucleotideSetupError::Upstream {
+                            stage: "ungapped statistics",
+                            status: 1,
+                        }) => continue,
+                        Err(error) => return Err(error.into()),
+                    };
+                let mut local = collect_preliminary_database(&mut local_search, database)?;
+                let local_stats = local_search.stats();
+                stats.lookup_hits = stats.lookup_hits.wrapping_add(local_stats.lookup_hits);
+                stats.num_seqs_lookup_hits = stats
+                    .num_seqs_lookup_hits
+                    .wrapping_add(local_stats.num_seqs_lookup_hits);
+                stats.init_extends = stats.init_extends.wrapping_add(local_stats.init_extends);
+                stats.good_init_extends = stats
+                    .good_init_extends
+                    .wrapping_add(local_stats.good_init_extends);
+                stats.num_seqs_passed = stats
+                    .num_seqs_passed
+                    .wrapping_add(local_stats.num_seqs_passed);
+                checked(
+                    blast_hsp_stream_merge(
+                        plan.split_block(),
+                        chunk,
+                        &mut local,
+                        &mut combined,
+                        program,
+                    ),
+                    "split query preliminary stream merge",
+                )?;
             }
-            hitlist.hsplist_count = 0;
+            (combined, stats)
+        };
+        // BlastHSPStreamClose transfers the collector's selected lists, assigns
+        // query_index, sorts decreasing OID, then BatchRead consumes from the end.
+        let mut selected = Vec::new();
+        for query_index in 0..preliminary.num_queries as usize {
+            if let Some(hitlist) = preliminary.hitlist_array[query_index].as_mut() {
+                for entry in &mut hitlist.hsplist_array[..hitlist.hsplist_count as usize] {
+                    if let Some(mut list) = entry.take() {
+                        list.query_index = query_index as i32;
+                        selected.push(list);
+                    }
+                }
+                hitlist.hsplist_count = 0;
+            }
         }
+        selected.sort_by(|a, b| s_sort_hsp_list_by_oid(a, b));
+        let preliminary_subject_lists = selected.len();
+        let mut traceback_subject_lists = 0;
+        let mut results = blast_hsp_results_new(query_info.num_queries);
+        // Source BlastHSPStreamBatchRead groups all query lists for one subject.
+        // Selected lists already have source OID order; only the owner lifetime
+        // changes here, with one buffer bounded by the largest visited subject.
+        let mut expanded = Vec::new();
+        let mut expanded_oid = None;
+        while let Some(list) = selected.pop() {
+            let oid = list.oid;
+            let subject = usize::try_from(oid)
+                .ok()
+                .and_then(|oid| database.sequence(oid))
+                .ok_or(NucleotideSearchError::InvalidSubjectOrdinal(oid))?;
+            let query_index = list.query_index;
+            if expanded_oid != Some(oid) {
+                expand_nucleotide_subject(subject, &mut expanded);
+                expanded_oid = Some(oid);
+            }
+            let mut traced = search.traceback_preliminary_subject_expanded(&expanded, list)?;
+            traceback_subject_lists += 1;
+            traced.oid = oid;
+            traced.query_index = query_index;
+            if traced.hspcnt > 0 {
+                checked(
+                    blast_hsp_results_insert_hsp_list(
+                        &mut results,
+                        Some(traced),
+                        options.hitlist_size,
+                    ) as i32,
+                    "final result insertion",
+                )?;
+            }
+        }
+        checked(
+            blast_hsp_results_sort_by_evalue(Some(&mut results)) as i32,
+            "final result sorting",
+        )?;
+        s_blast_prune_extra_hits(&mut results, options.hitlist_size);
+        Ok(NucleotideSearchResults {
+            results,
+            query_ids: batch.identifiers().to_vec(),
+            subject_ids: database
+                .sequences()
+                .iter()
+                .map(|s| s.id().to_owned())
+                .collect(),
+            query_info,
+            task: batch.task(),
+            ungapped_stats,
+            preliminary_subject_lists,
+            traceback_subject_lists,
+        })
     }
-    selected.sort_by(|a, b| s_sort_hsp_list_by_oid(a, b));
-    let preliminary_subject_lists = selected.len();
-    let mut traceback_subject_lists = 0;
-    let mut results = blast_hsp_results_new(query_info.num_queries);
-    // Source BlastHSPStreamBatchRead groups all query lists for one subject.
-    // Selected lists already have source OID order; only the owner lifetime
-    // changes here, with one buffer bounded by the largest visited subject.
-    let mut expanded = Vec::new();
-    let mut expanded_oid = None;
-    while let Some(list) = selected.pop() {
-        let oid = list.oid;
-        let subject = usize::try_from(oid)
-            .ok()
-            .and_then(|oid| database.sequence(oid))
-            .ok_or(NucleotideSearchError::InvalidSubjectOrdinal(oid))?;
-        let query_index = list.query_index;
-        if expanded_oid != Some(oid) {
-            expand_nucleotide_subject(subject, &mut expanded);
-            expanded_oid = Some(oid);
-        }
-        let mut traced = search.traceback_preliminary_subject_expanded(&expanded, list)?;
-        traceback_subject_lists += 1;
-        traced.oid = oid;
-        traced.query_index = query_index;
-        if traced.hspcnt > 0 {
-            checked(
-                blast_hsp_results_insert_hsp_list(&mut results, Some(traced), options.hitlist_size)
-                    as i32,
-                "final result insertion",
-            )?;
-        }
-    }
-    checked(
-        blast_hsp_results_sort_by_evalue(Some(&mut results)) as i32,
-        "final result sorting",
-    )?;
-    s_blast_prune_extra_hits(&mut results, options.hitlist_size);
-    Ok(NucleotideSearchResults {
-        results,
-        query_ids: batch.identifiers().to_vec(),
-        subject_ids: database
-            .sequences()
-            .iter()
-            .map(|s| s.id().to_owned())
-            .collect(),
-        query_info,
-        task: batch.task(),
-        ungapped_stats,
-        preliminary_subject_lists,
-        traceback_subject_lists,
-    })
 }
 
 /// Native binding of the original OneContext chunk loop. Original packed data
